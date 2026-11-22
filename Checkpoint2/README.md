@@ -1,151 +1,46 @@
-# Log Parser System — Checkpoint 2
+# Log Parser System (Checkpoint 2)
 
-Продолжение проекта Checkpoint 1 на Go. Приложение разбирает строки логов:
-из `[ERROR] database connection lost` получает уровень `ERROR` и сообщение
-`database connection lost`. Задачи, состояния и результаты хранятся в памяти.
-Реализация находится в папке `Checkpoint2`. Исходный `Checkpoint1` сохранён без изменений.
-Имя Go-модуля `Checkpoint1` сохранено согласно требованию продолжать тот же модуль;
-совпадение префикса импортов с первым чекпоинтом ожидаемо.
+A Go log parser that extends Checkpoint 1 with concurrent task processing using a worker pool.
 
-## Структура
+## Architecture
 
-- `internal/domain/task/task.go` — задача, результат и состояния.
-- `internal/parser/parser.go` — прежний разбор и валидация строки лога.
-- `internal/storage/storage.go` — хранилище, уникальные ID, атомарные переходы состояний.
-- `internal/manager/manager.go` — создание и отправка задач, воркеры, остановка.
-- `main.go` — пример асинхронной обработки нескольких логов.
+- **Domain**: Contains task models, results, and lifecycle constants.
+- **Storage**: Stores tasks in memory. An `RWMutex` protects IDs, task states, and results. Retrieval returns copies.
+- **Parser**: Validates log strings and extracts the level and message.
+- **Manager**: Creates tasks, manages the queue, and runs workers.
 
-## Создание и обработка
+## Task Lifecycle
 
-`NewTaskManager(store)` сразу запускает **2 воркера**. Очередь — канал
-`chan int` ёмкостью **10 ожидающих задач**. Задачи, уже взятые воркерами,
-не занимают место в очереди. Количество воркеров остаётся постоянным.
+`PENDING → QUEUED → PROCESSING → COMPLETED / FAILED`
 
-```text
-CreateTask → хранилище (Pending)
-SubmitTask → канал с ID (Queued)
-                 ↓
-         Worker 1 / Worker 2
-                 ↓
-             ParseLog
-                 ↓
-     результат в хранилище (Completed / Failed)
-```
+Successful tasks store their parsing results. Failed tasks store an error message.
+Duplicate submissions return `ErrInvalidState`.
+The original synchronous `ProcessTask` method is also available.
 
-1. `CreateTask(rawLog)` сохраняет задачу и возвращает уникальный ID.
-2. `SubmitTask(id)` ставит существующую задачу в очередь и сразу возвращается.
-3. Воркер получает ID, меняет состояние и вызывает парсер без удержания mutex.
-4. `GetTask(id)` возвращает копию текущего состояния задачи, в том числе во время обработки.
-5. `Shutdown()` прекращает приём, завершает принятые задачи и ждёт остановки воркеров.
+## Concurrent Processing
 
-Конструктор `NewTaskManagerWithConfig(store, workers, capacity)` позволяет
-изменить настройки. Допускаются минимум 2 воркера и положительная ёмкость очереди;
-иначе возвращается `ErrInvalidConfig`.
+- `CreateTask` creates a task; `SubmitTask` queues its ID without waiting for processing.
+- **2 workers** consume tasks from a buffered channel with a capacity of **10**.
+- A full queue returns `ErrQueueFull`; the task remains `PENDING` for a later retry.
+- State checks and updates are atomic. Parsing runs without holding locks.
+- `Shutdown` rejects new work, closes the queue, finishes accepted tasks, and waits for workers using a `WaitGroup`. Repeated shutdown calls are safe.
 
-Синхронный `ProcessTask(id)` сохранён для совместимости с Checkpoint 1.
-Для работы через ограниченный пул используется `SubmitTask`.
-Прямые вызовы `ProcessTask` выполняются в вызывающих горутинах вне пула;
-они используют ту же защиту состояний, а `Shutdown` также ждёт их завершения.
+## How to run
 
-## Состояния и ошибки
+From the repository root:
 
-```text
-Pending → Queued → Processing → Completed
-                        ↓
-                      Failed
-```
-
-Для синхронного `ProcessTask` переход: `Pending → Processing → Completed / Failed`.
-
-- Отправить можно только задачу `Pending`. Повторная отправка задач `Queued`,
-  `Processing`, `Completed` или `Failed` возвращает `ErrInvalidState`.
-- Полная очередь возвращает `ErrQueueFull` без ожидания. Задача остаётся
-  `Pending`; её можно отправить повторно, когда освободится место.
-- Неизвестный ID возвращает `ErrTaskNotFound`.
-- Как и в Checkpoint 1, строка проверяется парсером при обработке.
-  Пустая строка или неверный формат приводят к `Failed`: текст ошибки сохраняется
-  в `Task.Error`, успешный результат не записывается. Воркер продолжает работу.
-- Автоматических повторных попыток для `Failed` нет; можно создать новую задачу.
-- После начала остановки создание, отправка и синхронный запуск возвращают
-  `ErrStopped`. Чтение сохранённых задач остаётся доступным.
-
-## Защита общих данных и остановка
-
-`MemoryStorage.mu` (`sync.RWMutex`) защищает карту задач, счётчик ID и все поля
-сохранённых задач. В карте лежат значения, а `Save` и `GetByID` копируют данные,
-поэтому изменение полученной копии не меняет хранилище.
-
-`Transition` проверяет предыдущее состояние и записывает новое состояние
-с результатом под одной блокировкой. Два конкурентных вызова не могут
-одновременно перевести одну задачу из `Pending` в следующее состояние.
-
-`TaskManager.mu` (`sync.Mutex`) защищает флаг остановки и операции отправки/закрытия
-канала. Отправка в очередь неблокирующая, поэтому заполненный канал не удерживает
-этот mutex в ожидании воркера. При отказе очередь не содержит ID, и состояние
-задачи возвращается из `Queued` в `Pending` до освобождения mutex менеджера.
-
-Только `Shutdown` закрывает канал. Под тем же mutex он устанавливает флаг
-остановки, поэтому конкурентный `SubmitTask` не отправит ID в закрытый канал.
-Цикл `for id := range queue` дочитывает закрытый канал до конца. После этого
-воркеры вызывают `Done`, а `WaitGroup.Wait` позволяет дождаться их завершения.
-Повторные и одновременные вызовы `Shutdown` безопасны.
-
-Парсер работает без блокировок менеджера или хранилища: разные задачи могут
-обрабатываться одновременно. Порядок завершения задач не гарантируется.
-Принудительной отмены нет: `Shutdown` ждёт завершения обработки принятых задач.
-Неотправленные задачи `Pending` не обрабатываются при остановке.
-
-## Запуск и проверки
-
-Из корня репозитория перейти в папку второго чекпоинта:
-
-```powershell
+```bash
 cd Checkpoint2
-go run .
+go run main.go
+```
+
+Run checks and tests:
+
+```bash
 gofmt -l .
 go vet ./...
 go test ./...
 go test -race ./...
 ```
 
-`gofmt -l .` не должен выводить имена файлов.
-
-На Windows для `-race` требуется включённый CGO и C-компилятор, например
-[LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases).
-В этой рабочей копии переносимый компилятор уже подготовлен в `work/toolchain`
-в корне репозитория. Он исключён из Git. Из папки `Checkpoint2`:
-
-```powershell
-$env:CGO_ENABLED = "1"
-$compiler = Get-ChildItem ..\work\toolchain -Filter clang.exe -Recurse | Select-Object -First 1
-$env:CC = $compiler.FullName
-$env:PATH = $compiler.DirectoryName + ";" + $env:PATH
-go test -race ./...
-```
-
-На другом компьютере нужно скачать компилятор отдельно и указать его полный путь
-в `$env:CC`. Эти переменные действуют только в текущем сеансе PowerShell.
-
-Тесты проверяют запуск пула, асинхронную отправку, одновременную обработку
-двух задач, ограничение числа обработчиков, заполненную очередь и повторную
-попытку, дубликаты, результаты и ошибки парсинга, конкурентное создание/чтение,
-уникальность ID, копирование данных, завершение очереди и одновременные
-отправку/остановку. Для управления обработкой используются каналы; таймауты
-нужны только для обнаружения зависаний. Произвольных `time.Sleep` нет.
-
-## Объяснение для защиты
-
-«Мой проект разбирает строки логов. Я сохранил логику Checkpoint 1 и добавил
-двух постоянных воркеров. SubmitTask кладёт ID в буферизированный канал
-ёмкостью 10 и возвращается, не ожидая результата. Воркеры читают канал,
-переводят задачи в Processing и запускают парсер. При успехе сохраняются
-результат и Completed, при ошибке — Failed и текст ошибки.
-
-RWMutex защищает карту, ID и поля задач. Получение возвращает копию задачи.
-Проверка и изменение состояния выполняются атомарно, поэтому одна задача
-не запускается дважды. Во время парсинга блокировки не удерживаются.
-
-Если очередь заполнена, возвращаю ошибку и сохраняю Pending. При остановке
-под mutex запрещаю новые задачи и закрываю канал. Воркеры дочитывают его,
-а WaitGroup ждёт их завершения. Тест с каналом удерживает первый обработчик
-и подтверждает запуск второго до завершения первого».
+On Windows, race detection requires `CGO_ENABLED=1` and a C compiler.
